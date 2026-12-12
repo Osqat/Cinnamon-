@@ -2,11 +2,7 @@ using System;
 
 namespace Cinnamon
 {
-    /// <summary>
-    /// Apply to an assembly to opt into CinnamonPatcher auto-update from GitHub Releases.
-    /// The GitHub release must have a DLL asset named exactly: AssemblyName + ".dll"
-    /// Example: [assembly: Cinnamon.AutoUpdate("myusername/mymod")]
-    /// </summary>
+    /// <summary>No longer does anything. Kept so that older mods carrying it still load.</summary>
     [AttributeUsage(AttributeTargets.Assembly)]
     public sealed class AutoUpdateAttribute : Attribute
     {

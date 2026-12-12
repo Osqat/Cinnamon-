@@ -1,149 +1,92 @@
-using BepInEx;
-using BepInEx.Logging;
-using Cinnamon.UI;
-using HarmonyLib;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Reflection;
 using System.Text;
+using BepInEx;
+using BepInEx.Logging;
+using Mono.Cecil;
 
-[assembly: System.Reflection.AssemblyVersion("0.11.0")]
-[assembly: Cinnamon.AutoUpdate("Osqat/Cinnamon-")]
+[assembly: System.Reflection.AssemblyVersion("0.12.0")]
 
 namespace Cinnamon
 {
-    [BepInPlugin("com.osqat.cinnamon", "Cinnamon", "0.11.0")]  // NUMERIC ONLY — BepInEx calls Version.Parse()
+    // Cinnamon is retired. This last version downloads nothing: it only removes itself and the
+    // patcher that older versions installed.
+    [BepInPlugin("com.osqat.cinnamon", "Cinnamon", "0.12.0")]
     public class Plugin : BaseUnityPlugin
     {
-        internal const string PreRelease = "-beta"; // set to "" for stable releases
-        internal static ManualLogSource Log;
-        internal static string VersionString => Assembly.GetExecutingAssembly().GetName().Version.ToString(3) + PreRelease;
-
-        static string _pendingPatcherPath;
+        static ManualLogSource Log;
+        bool _remove;
 
         void Awake()
         {
             Log = Logger;
-            string logPath = Path.Combine(BepInEx.Paths.BepInExRootPath, "CinnamonUpdate.log");
-            BepInEx.Logging.Logger.Listeners.Add(new CinnamonLogListener(logPath, VersionString));
-            Log.LogInfo("[Cinnamon] loaded.");
-            new Harmony("com.osqat.cinnamon").PatchAll();
         }
 
         void Start()
         {
-            ExtractPatcher();
-            Updater.CheckAsync(BepInEx.Paths.PluginPath, Log);
+            // While an installed mod still needs Cinnamon, leave everything in place: the old
+            // patcher has to stay so that mod can receive the update that drops the dependency.
+            var dependents = FindDependents(Paths.PluginPath);
+            _remove = dependents.Count == 0;
+            if (_remove)
+                Log.LogInfo("Cinnamon is retired and will remove itself when the game closes.");
+            else
+                Log.LogWarning($"Cinnamon is retired. Still needed by: {string.Join(", ", dependents.ToArray())}. Update them and it will remove itself.");
         }
 
+        static List<string> FindDependents(string pluginsPath)
+        {
+            var found = new List<string>();
+            foreach (var path in Directory.GetFiles(pluginsPath, "*.dll", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    using (var assembly = AssemblyDefinition.ReadAssembly(path))
+                        foreach (var reference in assembly.MainModule.AssemblyReferences)
+                            if (reference.Name == "Cinnamon") { found.Add(Path.GetFileName(path)); break; }
+                }
+                catch (BadImageFormatException) { }   // a native DLL, so not a mod
+                catch (Exception) { found.Add(Path.GetFileName(path)); }   // unreadable: assume it needs us
+            }
+            return found;
+        }
+
+        // Mono keeps these DLLs open while the game runs, so a hidden cmd deletes them after it exits.
         void OnApplicationQuit()
         {
-            if (_pendingPatcherPath == null) return;
-            string pendingPath = _pendingPatcherPath + ".pending";
-            if (!File.Exists(pendingPath)) return;
+            if (!_remove) return;
             try
             {
-                // Mono holds the patcher DLL memory-mapped for the entire process lifetime —
-                // any write to it fails until the process exits. Spawn a cmd that polls
-                // until this PID disappears, then moves .pending into place.
+                string self    = typeof(Plugin).Assembly.Location;
+                string patcher = Path.Combine(Paths.PatcherPluginPath, "CinnamonPatcher.dll");
                 int pid = Process.GetCurrentProcess().Id;
-                string batPath = Path.Combine(Path.GetTempPath(), "CinnamonPatcherUpdate.bat");
+                string batPath = Path.Combine(Path.GetTempPath(), "CinnamonRemove.bat");
+
                 var bat = new StringBuilder();
                 bat.Append("@echo off\r\n");
+                bat.Append("chcp 65001 >nul\r\n");   // so a game folder with accented letters still works
                 bat.Append(":wait\r\n");
                 bat.Append($"tasklist /FI \"PID eq {pid}\" /FO csv 2>nul | findstr /I \"{pid}\" >nul\r\n");
                 bat.Append("if %errorlevel% equ 0 (timeout /t 1 /nobreak >nul & goto wait)\r\n");
-                bat.Append($"move /y \"{pendingPath}\" \"{_pendingPatcherPath}\"\r\n");
+                foreach (var file in new[] { self, patcher, patcher + ".pending", Path.Combine(Paths.BepInExRootPath, "CinnamonUpdate.log") })
+                    bat.Append($"if exist \"{file}\" del /f /q \"{file}\"\r\n");
                 bat.Append("del \"%~f0\"\r\n");
-                File.WriteAllText(batPath, bat.ToString(), Encoding.ASCII);
-                Process.Start(new ProcessStartInfo {
+                File.WriteAllText(batPath, bat.ToString(), new UTF8Encoding(false));
+
+                Process.Start(new ProcessStartInfo
+                {
                     FileName = "cmd.exe",
                     Arguments = $"/c \"{batPath}\"",
                     CreateNoWindow = true,
                     UseShellExecute = false
                 });
-                Log.LogInfo("[Cinnamon] Patcher updater launched — effective next launch.");
             }
             catch (Exception ex)
             {
-                Log.LogWarning($"[Cinnamon] Failed to launch patcher updater: {ex.Message}");
+                Log.LogWarning($"Could not remove Cinnamon: {ex.Message}. You can delete it by hand.");
             }
-        }
-
-        static void ExtractPatcher()
-        {
-            try
-            {
-                string patcherPath = Path.Combine(BepInEx.Paths.PatcherPluginPath, "CinnamonPatcher.dll");
-                using (var src = typeof(Plugin).Assembly.GetManifestResourceStream("CinnamonPatcher.dll"))
-                {
-                    if (src == null) { Log.LogWarning("[Cinnamon] Embedded patcher not found."); return; }
-                    var bytes = new byte[src.Length];
-                    src.Read(bytes, 0, bytes.Length);
-
-                    if (FileMatchesBytes(patcherPath, bytes))
-                    {
-                        // Clean up any leftover .pending from a previous session
-                        try { File.Delete(patcherPath + ".pending"); } catch { }
-                        return;
-                    }
-
-                    // Stage 1: direct write (works on first install — patcher not yet loaded)
-                    try
-                    {
-                        if (File.Exists(patcherPath))
-                            try { File.SetAttributes(patcherPath, FileAttributes.Normal); } catch { }
-                        File.WriteAllBytes(patcherPath, bytes);
-                        Log.LogDebug("[Cinnamon] Patcher refreshed.");
-                        return;
-                    }
-                    catch { }
-
-                    // Stage 2: patcher DLL is memory-mapped for this entire process — write
-                    // a .pending file now; OnApplicationQuit spawns cmd to apply it after exit.
-                    string pendingPath = patcherPath + ".pending";
-                    try { File.WriteAllBytes(pendingPath, bytes); }
-                    catch (Exception ex) { Log.LogWarning($"[Cinnamon] Could not stage patcher update: {ex.Message}"); return; }
-                    Log.LogInfo("[Cinnamon] Patcher update staged — will apply on game exit.");
-                    _pendingPatcherPath = patcherPath;
-                }
-            }
-            catch (Exception ex) { Log.LogWarning($"[Cinnamon] Failed to extract patcher: {ex.Message}"); }
-        }
-
-        static bool FileMatchesBytes(string path, byte[] bytes)
-        {
-            try
-            {
-                var existing = File.ReadAllBytes(path);
-                if (existing.Length != bytes.Length) return false;
-                for (int i = 0; i < bytes.Length; i++)
-                    if (existing[i] != bytes[i]) return false;
-                return true;
-            }
-            catch { return false; }
-        }
-
-        class CinnamonLogListener : ILogListener
-        {
-            readonly string _path;
-
-            public CinnamonLogListener(string path, string version)
-            {
-                _path = path;
-                try { File.AppendAllText(path, $"\n=== Cinnamon {version} ===\n"); }
-                catch { }
-            }
-
-            public void LogEvent(object sender, LogEventArgs e)
-            {
-                if (!e.Source.SourceName.Contains("Cinnamon")) return;
-                try { File.AppendAllText(_path, $"[{e.Level}] {e.Data}\n"); }
-                catch { }
-            }
-
-            public void Dispose() { }
         }
     }
 }
